@@ -2,6 +2,7 @@
   "name": "dsh-write-rule-guard",
   "version": "0.5.1",
   "description": "「DSH·写入规则守卫」：禁止在 edit/write 写入内容中使用匹配正则的字符，extraTools 可额外配置拦截更多工具。拦截模式可选任何失败或仅规则拦截，可在设置页逐条开关规则与选全局模式，也可在会话视图的「写入规则」页只给当前会话关掉条目并单独选模式。",
+  "homepage": "https://space.bilibili.com/497200545",
   "keywords": [
     "deepseek-harness",
     "dsh",
@@ -21,7 +22,10 @@
     "type": "git",
     "url": "git+https://github.com/better-er/dsh-write-rule-guard.git"
   },
-  "author": "betterer",
+  "author": {
+    "name": "better-er",
+    "url": "https://github.com/better-er"
+  },
   "type": "module",
   "packageManager": "pnpm@10.28.2",
   "main": "lib/index.js",

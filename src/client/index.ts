@@ -14,7 +14,7 @@ import { SessionRuleView } from './session-view'
 export const name = 'dsh-write-rule-guard'
 
 /** 需要的客户端服务：slots 提供两处槽位，remote.settings 读写配置表单。 */
-export const inject = ['slots', 'remote.settings']
+export const inject = ['slots', 'remote:settings']
 
 /** 沿用内置设置页的排版：行分隔线、标题与说明的字号颜色都取主题语义令牌。 */
 const CSS = [

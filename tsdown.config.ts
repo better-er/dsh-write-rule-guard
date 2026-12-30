@@ -22,8 +22,9 @@ export default defineConfig([
     clean: false,
     sourcemap: true,
     deps: {
-      // schemastery 由 dsh 安装提供，作为 peer 在运行时解析，不打进产物。
+      // schemastery 由 dsh 安装提供，作为 peer 在运行时解析，不打进产物；dsh-fs-patch 纯工具库打进 host 产物。
       neverBundle: ['@deepseek-ai/schemastery'],
+      alwaysBundle: ['@deepseek-ai/dsh-fs-patch'],
     },
   },
   {

@@ -17,6 +17,7 @@
  */
 
 import type { Volatile } from '@deepseek-ai/cordis'
+import { parsePatch, PatchParseError } from '@deepseek-ai/dsh-fs-patch'
 import Schema from '@deepseek-ai/schemastery'
 
 /** 插件名，与 cordis.patch.yml 的 name 一致。 */
@@ -119,6 +120,7 @@ export const Config: Schema<{
   extraTools: Schema.array(Schema.object({
     name: Schema.string().required(),
     contentKey: Schema.string().required(),
+    kind: Schema.const('patch'),
   })).default([]).volatile(),
   sessionOverrides: Schema.dict(Schema.array(Schema.string())).default({}).volatile(),
   exemptErrors: Schema.array(Schema.string()).default([]).volatile(),
@@ -129,10 +131,12 @@ export const Config: Schema<{
  * 文件路径参数固定按 file_path 读取，路径字段名不同的工具命中规则时 {file} 会填成「未知路径」。
  */
 export interface ExtraTool {
-  /** 工具名，如 edit_remote；与内置 edit / write 同名时会覆盖内置映射。 */
+  /** 工具名，如 edit_remote；与内置 edit / write / apply_patch 同名时会覆盖内置映射。 */
   name: string
-  /** 承载新内容的参数字段名，如 new_string。 */
+  /** 承载新内容的参数字段名，如 new_string、content 或 input。 */
   contentKey: string
+  /** 工具形态：省略按普通文本检查，patch 按补丁解析并检查 add 正文与 update 各 hunk 的 newLines。 */
+  kind?: 'patch'
 }
 
 /**
@@ -194,7 +198,11 @@ export function normalizeConfig(config: Partial<Config> = {}): Config {
     .filter((t) => t !== null && typeof t === 'object'
       && typeof t.name === 'string' && t.name.trim() !== ''
       && typeof t.contentKey === 'string' && t.contentKey.trim() !== '')
-    .map((t) => ({ name: t.name, contentKey: t.contentKey }))
+    .map((t) => ({
+      name: t.name,
+      contentKey: t.contentKey,
+      ...(t.kind === 'patch' ? { kind: 'patch' as const } : {}),
+    }))
   const exemptRaw = configValue<string[]>(fields.exemptErrors)
   const exemptErrors = (Array.isArray(exemptRaw) ? exemptRaw : [])
     .filter((item): item is string => typeof item === 'string' && item.trim() !== '')
@@ -280,9 +288,55 @@ export function checkContent(content: string, config: Config, file: string, skip
   return reasons.length > 0 ? reasons.join(config.joiner) : null
 }
 
-/** 内置拦截的 edit / write 各自承载新内容的参数字段名。 */
+/**
+ * 复用官方 parsePatch 解析补丁，提取各写入操作的目标路径与新内容，
+ * 对 add 取全文、对 update 取各 hunk 的 newLines，与 edit 检查 new_string 语义一致。
+ * 补丁语法非法时返回空列表，交由工具本身报错。
+ */
+export function extractPatchContents(patch: string): Array<{ file: string; content: string }> {
+  let operations
+  try {
+    operations = parsePatch(patch)
+  } catch (error) {
+    if (error instanceof PatchParseError) return []
+    throw error
+  }
+  const items: Array<{ file: string; content: string }> = []
+  for (const operation of operations) {
+    if (operation.kind === 'add') {
+      if (operation.content !== '') items.push({ file: operation.path || '未知路径', content: operation.content })
+    } else if (operation.kind === 'update') {
+      const content = operation.hunks.flatMap((hunk) => hunk.newLines).join('\n')
+      if (content !== '') items.push({ file: (operation.moveTo ?? operation.path) || '未知路径', content })
+    }
+  }
+  return items
+}
+
+/** 对补丁中的各写入内容按文件执行规则检查，语义与 edit 检查 new_string 一致。 */
+export function checkPatchContent(patch: string, config: Config, skipPatterns: readonly string[] = []): string | null {
+  const items = extractPatchContents(patch)
+  if (items.length === 0) return null
+  const reasons: string[] = []
+  for (const { file, content } of items) {
+    const reason = checkContent(content, config, file, skipPatterns)
+    if (reason !== null) reasons.push(reason)
+  }
+  return reasons.length > 0 ? reasons.join(config.joiner) : null
+}
+
+/** 内置拦截工具各自承载新内容的参数字段与形态。 */
+interface ToolSpec {
+  contentKey: string
+  kind?: 'patch'
+}
+
 const FILE_PATH_KEY = 'file_path'
-const BUILTIN_CONTENT_KEYS: Record<string, string> = { edit: 'new_string', write: 'content' }
+const BUILTIN_TOOLS: Record<string, ToolSpec> = {
+  edit: { contentKey: 'new_string' },
+  write: { contentKey: 'content' },
+  apply_patch: { contentKey: 'input', kind: 'patch' },
+}
 
 /**
  * 插件入口：按被拦截工具的成败维护「禁 pwsh」状态机。
@@ -293,7 +347,7 @@ const BUILTIN_CONTENT_KEYS: Record<string, string> = { edit: 'new_string', write
  * - 被拦截工具成功，即内容未命中规则且真实执行无错 → 解除禁 pwsh 态，两种模式相同；
  * - 处于禁 pwsh 态时，本会话的 pwsh 一律拦截，文案用 pwshMessage 并把 {reason} 替换为最近一次失败理由；
  * - 禁态只在本回合内生效，回合边界一律重置为允许 pwsh。
- * 拦截工具：edit、write、edit_remote、write_remote。
+ * 拦截工具：edit、write、apply_patch、edit_remote、write_remote、apply_patch_remote。
  * 拦截模式由全局 mode 决定，会话级 sessionModes 优先，值为 inherit 时回落到全局。
  * 配置来自 cordis 配置文件的 enabled / mode / rules / extraTools；浏览器端设置页可逐条开关规则与选择模式，
  * 写入仍通过 settings 服务落回 profile 的 Cordis patch，与手改配置文件等价。
@@ -309,11 +363,13 @@ export function apply(ctx: any, config: Partial<Config> = {}): void {
     })
   }
   const source: () => Config = () => normalizeConfig(config)
-  /** 合并内置和配置的 extraTools，返回完整的工具 → contentKey 映射；extraTools 中与内置同名的条目会覆盖内置。 */
-  const getToolKeys = (cfg: Config): Record<string, string> => {
-    const keys = { ...BUILTIN_CONTENT_KEYS }
-    for (const t of cfg.extraTools) keys[t.name] = t.contentKey
-    return keys
+  /** 合并内置和配置的 extraTools，返回完整的工具 → 规格映射；extraTools 中与内置同名的条目会覆盖内置。 */
+  const getToolSpecs = (cfg: Config): Record<string, ToolSpec> => {
+    const specs: Record<string, ToolSpec> = { ...BUILTIN_TOOLS }
+    for (const t of cfg.extraTools) {
+      specs[t.name] = { contentKey: t.contentKey, ...(t.kind === 'patch' ? { kind: 'patch' } : {}) }
+    }
+    return specs
   }
   /** 取本会话生效的拦截模式：会话覆盖优先，inherit 或未设置时回落到全局。 */
   const modeOf = (cfg: Config, scope: string | null): GuardMode => {
@@ -343,16 +399,17 @@ export function apply(ctx: any, config: Partial<Config> = {}): void {
       }
       return next()
     }
-    const toolKeys = getToolKeys(cfg)
-    if (!toolKeys[exec.name]) return next()
+    const toolSpecs = getToolSpecs(cfg)
+    const spec = toolSpecs[exec.name]
+    if (!spec) return next()
     const args = exec.arguments
-    const newContentKey = toolKeys[exec.name]
-    const newContent = typeof args?.[newContentKey] === 'string' ? args[newContentKey] : undefined
+    const newContent = typeof args?.[spec.contentKey] === 'string' ? args[spec.contentKey] : undefined
     if (newContent === undefined || newContent === '') return next()
-    const filePath = typeof args?.[FILE_PATH_KEY] === 'string' ? args[FILE_PATH_KEY] : '未知路径'
     // 会话级豁免：当前会话单独关掉的规则不再检查。
     const skipped = scope !== null ? cfg.sessionOverrides[scope] ?? [] : []
-    const reason = checkContent(newContent, cfg, filePath, skipped)
+    const reason = spec.kind === 'patch'
+      ? checkPatchContent(newContent, cfg, skipped)
+      : checkContent(newContent, cfg, typeof args?.[FILE_PATH_KEY] === 'string' ? args[FILE_PATH_KEY] : '未知路径', skipped)
     if (reason === null) return next()
     setLocked(scope, reason)
     return { kind: 'deny', reason }
@@ -362,8 +419,8 @@ export function apply(ctx: any, config: Partial<Config> = {}): void {
   ctx.on('tools/post-execute', async (exec: any, result: any, next: () => Promise<unknown>) => {
     const cfg = source()
     if (cfg.enabled !== true) return next()
-    const toolKeys = getToolKeys(cfg)
-    if (!toolKeys[exec.name]) return next()
+    const toolSpecs = getToolSpecs(cfg)
+    if (!toolSpecs[exec.name]) return next()
     const scope = exec.agent?.id ?? null
     if (result?.isError === true) {
       // guard 模式只认规则拦截，普通执行失败不管，状态保持原样。

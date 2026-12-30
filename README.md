@@ -2,7 +2,7 @@
 
 在写入类工具执行前按配置的正则检查内容，命中即拒绝写入并把 `pwsh` 切到禁用态。本回合内任一被拦截工具真实执行成功即解除禁用，回合结束恢复允许。`mode` 默认 `all`，任何失败都禁用；选 `guard` 则只认规则拦下，执行报错不改变状态。错误信息命中 `exemptErrors` 的失败不算失败。
 
-默认规则与工具范围由 `cordis.patch.yml` 随安装注入，匹配全角圆括号，默认覆盖 `edit` / `write` / `edit_remote` / `write_remote`，都可在配置文件里改。代码不内置默认规则，`rules` 为空即不拦截。
+默认规则与工具范围由 `cordis.patch.yml` 随安装注入，匹配全角圆括号，默认覆盖 `edit` / `write` / `apply_patch` / `edit_remote` / `write_remote` / `apply_patch_remote`，都可在配置文件里改。代码不内置默认规则，`rules` 为空即不拦截。
 
 设置页里有一页「写入规则守卫」，逐条列出规则，每条一个开关，另有总开关与拦截模式。开关与模式写入活动 profile 的 Cordis patch，和手改配置文件等价，对所有会话生效。
 
@@ -16,8 +16,8 @@ host 半身 `lib/index.js` 维护「禁 `pwsh`」状态：`pre-execute` 按 `ena
 
 ## 拦截范围
 
-- 工具：常态拦 `edit` 和 `write` 的写入内容，patch 默认再拦 [dsh-remote-file-system](https://github.com/better-er/dsh-remote-file-system) 的 `edit_remote` 与 `write_remote`，也可自行配置更多工具。`pwsh` 被拦时的文案由 `pwshMessage` 决定。
-- 字段：`edit` 的 `new_string`、`write` 的 `content`；`extraTools` 的工具按各自 `contentKey` 提取新内容，默认 `edit_remote` 取 `new_string`、`write_remote` 取 `content`。
+- 工具：常态拦 `edit`、`write` 和 `apply_patch` 的写入内容，patch 默认再拦 [dsh-remote-file-system](https://github.com/better-er/dsh-remote-file-system) 的 `edit_remote`、`write_remote` 与 `apply_patch_remote`，也可自行配置更多工具。`pwsh` 被拦时的文案由 `pwshMessage` 决定。
+- 字段：`edit` 的 `new_string`、`write` 的 `content`、`apply_patch` 经 `@deepseek-ai/dsh-fs-patch` 解析出的 `add` 正文与 `update` 各 hunk `newLines`；`extraTools` 的工具按各自 `contentKey` 提取新内容，声明 `kind: patch` 时按补丁解析并按文件归集路径。默认 `edit_remote` 取 `new_string`、`write_remote` 取 `content`、`apply_patch_remote` 取 `input` 补丁。
 - 场景：默认全局所有会话生效，`run_code` 内嵌的 `edit` / `write` 子调用同样被捕获；会话视图的「写入规则」页可以只给当前会话关掉指定条目或单独设置拦截模式。
 
 ## 宣传片
@@ -94,6 +94,9 @@ dsh plugin --profile web remove dsh-write-rule-guard
         contentKey: new_string
       - name: write_remote
         contentKey: content
+      - name: apply_patch_remote
+        contentKey: input
+        kind: patch
     exemptErrors:
       - 'old_string and new_string must differ'
 ```
